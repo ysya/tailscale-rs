@@ -1,0 +1,6 @@
+{
+  // Nobody may open a connection to a person's device, so the lab node gets an empty inbound filter.
+  "acls": [{ "action": "accept", "src": ["lab@"], "dst": ["tag:server:*", "10.77.0.0/24:*"] }],
+  "tagOwners": { "tag:server": ["lab@"] },
+  "autoApprovers": { "routes": { "10.77.0.0/24": ["tag:server"] } }
+}

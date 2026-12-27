@@ -1,0 +1,75 @@
+name: tailscale-rs-lab
+
+services:
+  headscale: &headscale
+    image: headscale/headscale:v0.29.9
+    command: serve
+    environment: { HEADSCALE_DISABLE_CHECK_UPDATES: "true" }
+    volumes: [ "./headscale:/etc/headscale:ro" ]
+    ports: [ "127.0.0.1:18080:8080" ]
+    networks: [ wan, wan2 ]
+
+  # Can hold a device back until it is approved, which the stable release cannot.
+  headscale-approval:
+    <<: *headscale
+    image: headscale/headscale:v0.30.0-beta.1
+    profiles: [ approval ]
+    environment:
+      HEADSCALE_CHECK_UPDATES: "false"
+      HEADSCALE_SERVER_URL: http://127.0.0.1:18081
+      HEADSCALE_NODE_DEVICE_APPROVAL: "true"
+    ports: [ "127.0.0.1:18081:8080" ]
+
+  # sshd, a port that sends 100 MB and one that counts what it gets; and the router into `lan`.
+  web-1:
+    build: ./node
+    hostname: web-1
+    command:
+      - sh
+      - -c
+      - |
+        /usr/sbin/sshd
+        nc -lk -p 9001 -e head -c 100000000 /dev/zero &
+        nc -lk -p 9002 -e wc -c &
+        exec tailscaled --state=mem:
+    cap_add: [ NET_ADMIN, NET_RAW ]
+    devices: [ /dev/net/tun ]
+    sysctls: { net.ipv4.ip_forward: "1" }
+    networks: { wan: {}, lan: { ipv4_address: 10.77.0.2 } }
+
+  lan-1:
+    build: ./node
+    hostname: lan-1
+    networks: { lan: { ipv4_address: 10.77.0.10 } }
+
+  # Builds examples/lab_node.rs from this checkout and runs it. The feature lets it fetch the lab's
+  # control key over plain HTTP.
+  lab-node:
+    image: rust:1.98.1
+    working_dir: /src
+    command:
+      - sh
+      - -c
+      - |
+        cargo build --locked --example lab_node --features ts_control/insecure-keyfetch &&
+        ln -sf $$CARGO_TARGET_DIR/debug/examples/lab_node /usr/local/bin/ &&
+        exec lab_node serve
+    environment:
+      RUSTUP_TOOLCHAIN: 1.98.1
+      CARGO_HOME: /build/cargo
+      CARGO_TARGET_DIR: /build/target
+      CARGO_PROFILE_DEV_OPT_LEVEL: 2
+      LAB_DIR: /run/lab
+      LAB_CONTROL: http://headscale:8080
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes: [ "..:/src:ro", "build:/build" ]
+    networks: [ wan ]
+    healthcheck: { test: [ CMD, test, -S, /run/lab/sock ], start_period: 30m }
+
+networks:
+  wan: {}
+  wan2: {}
+  lan: { internal: true, ipam: { config: [ { subnet: 10.77.0.0/24 } ] } }
+
+volumes:
+  build: {}
