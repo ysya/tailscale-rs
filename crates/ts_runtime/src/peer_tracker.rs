@@ -59,6 +59,13 @@ impl PeerTracker {
 
         ids.iter().filter_map(|id| txn.Peers.get(id)).collect()
     }
+
+    fn all(&self) -> Vec<Node> {
+        let store = self.env.kv_store();
+        store.Peers.with_iter(KV_OWNER, |peers| {
+            peers.map(|(_, node)| node.clone()).collect()
+        })
+    }
 }
 
 impl kameo::Actor for PeerTracker {
@@ -81,6 +88,7 @@ enum Pending {
     PeerByName(PeerByName, ReplySender<Option<Node>>),
     AcceptedRoute(PeerByAcceptedRoute, ReplySender<Vec<Node>>),
     TailnetIp(PeerByTailnetIp, ReplySender<Option<Node>>),
+    All(ReplySender<Vec<Node>>),
 }
 
 // For messages with arguments, a struct is generated with the args as fields. They aren't
@@ -156,6 +164,22 @@ mod msg_impl {
 
             sender.send(self.get_route(ip.into()));
 
+            deleg
+        }
+
+        /// Every peer in the current netmap.
+        #[message(ctx)]
+        pub fn all_peers(
+            &mut self,
+            ctx: &mut Context<Self, DelegatedReply<Vec<Node>>>,
+        ) -> DelegatedReply<Vec<Node>> {
+            let (deleg, sender) = ctx.reply_sender();
+            let Some(sender) = sender else { return deleg };
+            if !self.seen_state_update {
+                self.pending_requests.push(Pending::All(sender));
+                return deleg;
+            }
+            sender.send(self.all());
             deleg
         }
 
@@ -344,6 +368,7 @@ impl PeerTracker {
                 Pending::AcceptedRoute(PeerByAcceptedRoute { ip }, reply) => {
                     reply.send(self.get_route(ip.into()));
                 }
+                Pending::All(reply) => reply.send(self.all()),
             }
         }
     }
