@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::{ActorRef, Spawn, WeakActorRef},
+    error::ActorStopReason,
     message::{Context, StreamMessage},
     prelude::{Message, ReplySender},
     reply::DelegatedReply,
@@ -33,6 +34,7 @@ pub struct ControlRunner {
 
     self_node: Option<Node>,
     pending_node_requests: Vec<PendingNodeRequest>,
+    map_task: Option<tokio::task::AbortHandle>,
 }
 
 /// The response to [`AuthUrl`]: what the state of control server auth is.
@@ -205,7 +207,20 @@ impl kameo::Actor for ControlRunner {
             endpoints: Default::default(),
             self_node: None,
             pending_node_requests: Default::default(),
+            map_task: None,
         })
+    }
+
+    async fn on_stop(
+        &mut self,
+        _: WeakActorRef<Self>,
+        _: ActorStopReason,
+    ) -> Result<(), Self::Error> {
+        // The restarted actor has the same address: the end of the old stream would stop it too.
+        if let Some(task) = self.map_task.take() {
+            task.abort();
+        }
+        Ok(())
     }
 }
 
@@ -442,7 +457,11 @@ impl Message<RegisterResult> for ControlRunner {
 
         let stream = map_stream(reader).map(Arc::new);
 
-        ctx.actor_ref().attach_stream(stream.boxed(), (), ());
+        self.map_task = Some(
+            ctx.actor_ref()
+                .attach_stream(stream.boxed(), (), ())
+                .abort_handle(),
+        );
     }
 }
 

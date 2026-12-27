@@ -181,6 +181,8 @@ pub struct Device {
     runtime: ts_runtime::ActorRef<ts_runtime::Runtime>,
     channel: Channel,
     shutting_down: Arc<AtomicBool>,
+    /// Our own addresses, kept so that connecting to a peer does not wait for control.
+    addrs: tokio::sync::OnceCell<(Ipv4Addr, Ipv6Addr)>,
 }
 
 /// Whether this node is authorized to join the tailnet.
@@ -252,6 +254,7 @@ impl Device {
             runtime: rt,
             channel,
             shutting_down: Arc::new(AtomicBool::new(false)),
+            addrs: Default::default(),
         })
     }
 
@@ -309,9 +312,15 @@ impl Device {
 
     /// Connect to a TCP socket at the remote address.
     pub async fn tcp_connect(&self, remote: SocketAddr) -> Result<netstack::TcpStream, Error> {
+        let (v4, v6) = *self
+            .addrs
+            .get_or_try_init(async || {
+                Ok::<_, Error>((self.ipv4_addr().await?, self.ipv6_addr().await?))
+            })
+            .await?;
         let ip: IpAddr = match remote.is_ipv4() {
-            true => self.ipv4_addr().await?.into(),
-            false => self.ipv6_addr().await?.into(),
+            true => v4.into(),
+            false => v6.into(),
         };
 
         // TODO(npry): collision checking
