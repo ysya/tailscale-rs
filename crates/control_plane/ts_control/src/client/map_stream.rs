@@ -102,12 +102,18 @@ pub struct StateUpdate {
     pub dial_plan: Option<DialPlan>,
 }
 
+/// How long control may stay silent before its connection is taken for dead.
+const CONTROL_SILENCE: core::time::Duration = core::time::Duration::from_secs(125);
+
 /// Read a stream of netmap responses from `reader`, converting them into `StateUpdate`s.
 pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpdate> {
     futures_util::stream::unfold(reader, async |mut reader| {
-        let msg_len = reader
-            .read_u32_le()
+        // Control sends a keepalive about once a minute. Silence past this means that it dropped us and we never
+        // heard, as after a sleep: ending the stream makes the control runner dial again.
+        let msg_len = tokio::time::timeout(CONTROL_SILENCE, reader.read_u32_le())
             .await
+            .inspect_err(|_| tracing::warn!("control went silent, reconnecting"))
+            .ok()?
             .inspect_err(|e| {
                 tracing::error!(error = %e, "could not read netmap length");
             })
