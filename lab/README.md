@@ -36,12 +36,13 @@ node push web-1 9002 100
 ## Cut the network
 
 `./cuts.sh 40` moves the signed-in node between two networks 40 times, each time after a few seconds without any, and
-prints how long new connections and control took to come back. Headscale does not notice such a cut: it lists the node
-as online all through it. So the script gives the node a new name while it is away, and control counts as back when the
-node knows that name, which only a new control connection can tell it. `docker compose logs lab-node` has the node's log.
+prints how long new connections and control took to come back, and when a connection worked with both back. Headscale
+does not notice such a cut: it lists the node as online all through it. So the script gives the node a new name while it
+is away, and control counts as back when the node knows that name, which only a new control connection can tell it. It
+stops when a cut did not happen. `docker compose logs lab-node` has the node's log.
 
-Last run, December 2026, on Docker for macOS (ARM64): 40 cuts, all recovered. New connections after 1 to 8 s (median 2),
-control after 1 to 3 s (median 2), no panics.
+Last run, December 2026, on Docker for macOS (ARM64): 40 cuts, all recovered. New connections after 0 to 9 s (median 3),
+control after 1 to 3 s (median 2), both after 1 to 9 s (median 3), no panics.
 
 ## A device that waits for approval
 
@@ -68,5 +69,5 @@ held status                             # authorized lab-node 100.64.0.1 expires
 ## Clean up
 
 ```sh
-docker compose --profile approval down -v --rmi local
+docker compose --profile approval down -v --remove-orphans --rmi local
 ```
