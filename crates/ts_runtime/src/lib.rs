@@ -156,12 +156,20 @@ impl kameo::Actor for Runtime {
 /// Drop the connections to control and DERP and dial them again. For after a sleep or a change of network, when they can
 /// be dead without either end having said so. The overlay's TCP connections stay.
 #[derive(Clone, Copy, Debug)]
-pub struct Rebind;
+pub struct Rebind(std::time::Instant);
+
+impl Rebind {
+    /// Everything dialed before now is to be dialed again.
+    pub fn now() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
 
 impl kameo::message::Message<Rebind> for Runtime {
     type Reply = ();
 
     async fn handle(&mut self, msg: Rebind, _ctx: &mut Context<Self, Self::Reply>) {
+        self.env.rebound.notify_waiters();
         if let Err(e) = self.env.publish_noretain(msg).await {
             tracing::error!(error = %e, "publishing rebind");
         }

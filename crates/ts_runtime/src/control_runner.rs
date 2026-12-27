@@ -34,7 +34,9 @@ pub struct ControlRunner {
 
     self_node: Option<Node>,
     pending_node_requests: Vec<PendingNodeRequest>,
-    map_task: Option<tokio::task::AbortHandle>,
+    /// Everything that sends to this actor from outside and would go on doing so after a restart.
+    feeds: Vec<tokio::task::AbortHandle>,
+    started: std::time::Instant,
 }
 
 /// The response to [`AuthUrl`]: what the state of control server auth is.
@@ -111,6 +113,7 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+        let started = std::time::Instant::now();
         // Until there is a network: giving up here would use up the supervisor's restarts.
         let client = loop {
             let dialed = params
@@ -189,7 +192,7 @@ impl kameo::Actor for ControlRunner {
 
         params.env.subscribe::<direct::NewEndpoints>(&slf).await?;
         params.env.subscribe::<crate::Rebind>(&slf).await?;
-        params
+        let latency_feed = params
             .env
             .subscribe_store::<kv::DerpLatency>(&slf, KV_OWNER);
 
@@ -207,7 +210,8 @@ impl kameo::Actor for ControlRunner {
             endpoints: Default::default(),
             self_node: None,
             pending_node_requests: Default::default(),
-            map_task: None,
+            feeds: vec![latency_feed],
+            started,
         })
     }
 
@@ -217,8 +221,8 @@ impl kameo::Actor for ControlRunner {
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
         // The restarted actor has the same address: the end of the old stream would stop it too.
-        if let Some(task) = self.map_task.take() {
-            task.abort();
+        for feed in self.feeds.drain(..) {
+            feed.abort();
         }
         Ok(())
     }
@@ -365,7 +369,7 @@ impl ControlRunner {
             return true;
         };
 
-        let sent = tokio::time::timeout(
+        let sending = tokio::time::timeout(
             CONTROL_LIMIT,
             self.with_map_request(false, async |req| {
                 send_map_request(
@@ -375,9 +379,11 @@ impl ControlRunner {
                 )
                 .await
             }),
-        )
-        .await;
-        matches!(sent, Ok(Ok(_)))
+        );
+        tokio::select! {
+            sent = sending => matches!(sent, Ok(Ok(_))),
+            _ = self.params.env.rebound.notified() => false,
+        }
     }
 }
 
@@ -389,7 +395,10 @@ const REDIAL_WAIT: core::time::Duration = core::time::Duration::from_secs(1);
 impl Message<crate::Rebind> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, _: crate::Rebind, ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, rebind: crate::Rebind, ctx: &mut Context<Self, Self::Reply>) {
+        if rebind.0 < self.started {
+            return;
+        }
         tracing::info!("rebind: dialing control again");
         ctx.stop();
     }
@@ -459,7 +468,7 @@ impl Message<RegisterResult> for ControlRunner {
 
         let stream = map_stream(reader).map(Arc::new);
 
-        self.map_task = Some(
+        self.feeds.push(
             ctx.actor_ref()
                 .attach_stream(stream.boxed(), (), ())
                 .abort_handle(),
@@ -595,9 +604,11 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for ControlRunner {
             }
             StreamMessage::Finished(()) => {
                 tracing::error!("kv store subscription ended, resubscribing");
-                self.params
+                let feed = self
+                    .params
                     .env
                     .subscribe_store::<kv::DerpLatency>(ctx.actor_ref(), KV_OWNER);
+                self.feeds.push(feed);
             }
             _ => {}
         }

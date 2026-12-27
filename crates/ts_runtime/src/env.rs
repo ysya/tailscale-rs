@@ -28,6 +28,9 @@ pub struct Env {
 
     pub keys: Arc<ts_keys::NodeState>,
 
+    /// Notified on [`crate::Rebind`]: whoever waits for the network gives up at once.
+    pub rebound: Arc<tokio::sync::Notify>,
+
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
 }
 
@@ -39,6 +42,7 @@ impl Env {
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
+            rebound: Default::default(),
             notifier,
         }
     }
@@ -51,7 +55,7 @@ impl Env {
         &self,
         actor: &ActorRef<impl ts_kv_store_kameo::MessageBound<kv::Notification>>,
         owner: Owner,
-    ) {
+    ) -> tokio::task::AbortHandle {
         self.notifier.subscribe_and_notify::<D>(actor, owner)
     }
 

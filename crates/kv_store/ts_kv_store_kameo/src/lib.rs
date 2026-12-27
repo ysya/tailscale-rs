@@ -50,12 +50,13 @@ impl<Store: GeneratedStore> Notifier<Store> {
 
     /// Subscribe to changes in the kv store and deliver them as Kameo messages.
     ///
-    /// Subscribes `actor` to the whole table described by `D`.
+    /// Subscribes `actor` to the whole table described by `D`. The subscription outlives a supervised restart of
+    /// `actor`: abort the returned task when it stops.
     pub fn subscribe_and_notify<D: TableBound<Store>>(
         &self,
         actor: &ActorRef<impl MessageBound<Notification<Store>>>,
         owner: Owner,
-    ) {
+    ) -> tokio::task::AbortHandle {
         let subscriber = self.notifier.create_subscriber(owner);
         self.store()
             .subscribe_table_and_notify::<D>(&subscriber)
@@ -63,7 +64,9 @@ impl<Store: GeneratedStore> Notifier<Store> {
         let notifications = futures::stream::unfold(subscriber, async move |mut s| {
             s.recv().await.ok().map(|n| (n, s))
         });
-        actor.attach_stream(notifications.boxed(), (), ());
+        actor
+            .attach_stream(notifications.boxed(), (), ())
+            .abort_handle()
     }
 }
 

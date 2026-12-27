@@ -364,7 +364,7 @@ impl Device {
     /// Dial control and DERP again, keeping open TCP connections. Call it after a sleep or a change of network.
     pub async fn rebind(&self) -> Result<(), Error> {
         self.runtime()?
-            .ask(ts_runtime::Rebind)
+            .ask(ts_runtime::Rebind::now())
             .await
             .map_err(ts_runtime::Error::from)
             .map_err(Into::into)

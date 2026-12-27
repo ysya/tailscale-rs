@@ -58,7 +58,11 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for DerpLatencyMeasur
             it.map(|(id, region)| (*id, region.clone())).collect()
         });
         // TODO(nrc): would be nice for this to use the kv store directly so we don't need to clone the derp map.
-        let latencies = ts_netcheck::measure_derp_map(&derp_map, &Default::default()).await;
+        let config = Default::default();
+        let latencies = tokio::select! {
+            latencies = ts_netcheck::measure_derp_map(&derp_map, &config) => latencies,
+            _ = self.env.rebound.notified() => return,
+        };
 
         tracing::trace!(?latencies, "measurement complete");
 
