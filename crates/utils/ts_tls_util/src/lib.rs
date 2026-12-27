@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{
     TlsConnector,
-    rustls::{ClientConfig, RootCertStore},
+    rustls::{self, ClientConfig, RootCertStore},
 };
 pub use tokio_rustls::{client::TlsStream, rustls::pki_types::ServerName};
 use url::Url;
@@ -21,6 +21,14 @@ static ROOT_CERT_STORE: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
         roots: webpki_roots::TLS_SERVER_ROOTS.into(),
     })
 });
+
+/// Starts a client configuration that names its crypto provider, so rustls does not have to pick
+/// one when an application compiles in more than one.
+pub(crate) fn client_config() -> rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier> {
+    ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("the aws-lc-rs provider supports the default protocol versions")
+}
 
 /// Establishes a TLS stream with a server over an existing connection.
 ///
@@ -45,7 +53,7 @@ where
     Io: AsyncRead + AsyncWrite + Unpin,
 {
     // TODO(npry): custom tls cert verifier to support commonname overrides and self-signed certs
-    let mut rustls_config = ClientConfig::builder()
+    let mut rustls_config = client_config()
         .with_root_certificates(ROOT_CERT_STORE.clone())
         .with_no_client_auth();
 
@@ -64,4 +72,18 @@ where
 /// TLS streams.
 pub fn server_name(url: &Url) -> Option<ServerName<'_>> {
     ServerName::try_from(url.host_str()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_connection_names_its_crypto_provider() {
+        let (io, server) = tokio::io::duplex(1024);
+        drop(server);
+        let name = ServerName::try_from("control.example.com").unwrap();
+        // With two providers compiled in and none named, rustls panics before it sends anything.
+        assert!(connect(name, io).await.is_err());
+    }
 }

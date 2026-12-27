@@ -7,13 +7,12 @@ use tokio_rustls::{
     client::TlsStream,
     rustls,
     rustls::{
-        ClientConfig,
         client::danger::ServerCertVerified,
         pki_types::{CertificateDer, UnixTime},
     },
 };
 
-use crate::ServerName;
+use crate::{ServerName, client_config};
 
 /// Establishes a TLS stream with a server over an existing connection, skipping certificate
 /// verification entirely. Only for use in tests with self-signed certificates.
@@ -26,7 +25,7 @@ where
 {
     tracing::warn!(server_name = %server_name.to_str(), "connecting insecure TLS");
 
-    let rustls_config = ClientConfig::builder()
+    let rustls_config = client_config()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(InsecureCertVerifier))
         .with_no_client_auth();
