@@ -109,16 +109,26 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let client = params
-            .env
-            .ask::<DialerActor, _>(
-                None,
-                DialNext {
-                    url: params.config.server_url.clone(),
-                },
-                true,
-            )
-            .await?;
+        // Until there is a network: giving up here would use up the supervisor's restarts.
+        let client = loop {
+            let dialed = params
+                .env
+                .ask::<DialerActor, _>(
+                    None,
+                    DialNext {
+                        url: params.config.server_url.clone(),
+                    },
+                    true,
+                )
+                .await;
+            match dialed {
+                Ok(client) => break client,
+                Err(e) => {
+                    tracing::warn!(error = %e, "dialing control, trying again");
+                    tokio::time::sleep(REDIAL_WAIT).await;
+                }
+            }
+        };
 
         Task::supervise_with(&slf, {
             let aref = slf.downgrade();
@@ -176,6 +186,7 @@ impl kameo::Actor for ControlRunner {
         .await;
 
         params.env.subscribe::<direct::NewEndpoints>(&slf).await?;
+        params.env.subscribe::<crate::Rebind>(&slf).await?;
         params
             .env
             .subscribe_store::<kv::DerpLatency>(&slf, KV_OWNER);
@@ -332,22 +343,40 @@ impl ControlRunner {
         f(request).await
     }
 
-    async fn update_map_request(&self) {
+    /// Whether control took the update. When it did not, its connection is dead.
+    async fn update_map_request(&self) -> bool {
         let RegState::Registered(conn) = &self.state else {
             tracing::debug!("attempt to update map request while not registered");
-            return;
+            return true;
         };
 
-        self.with_map_request(false, async |req| {
-            send_map_request(
-                req,
-                &self.params.config.server_url.join("machine/map").unwrap(),
-                conn,
-            )
-            .await
-        })
-        .await
-        .unwrap();
+        let sent = tokio::time::timeout(
+            CONTROL_LIMIT,
+            self.with_map_request(false, async |req| {
+                send_map_request(
+                    req,
+                    &self.params.config.server_url.join("machine/map").unwrap(),
+                    conn,
+                )
+                .await
+            }),
+        )
+        .await;
+        matches!(sent, Ok(Ok(_)))
+    }
+}
+
+/// How long control has to take a connection or a request.
+const CONTROL_LIMIT: core::time::Duration = core::time::Duration::from_secs(10);
+/// The pause between two attempts to dial control.
+const REDIAL_WAIT: core::time::Duration = core::time::Duration::from_secs(1);
+
+impl Message<crate::Rebind> for ControlRunner {
+    type Reply = ();
+
+    async fn handle(&mut self, _: crate::Rebind, ctx: &mut Context<Self, Self::Reply>) {
+        tracing::info!("rebind: dialing control again");
+        ctx.stop();
     }
 }
 
@@ -505,13 +534,16 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
 impl Message<direct::NewEndpoints> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, msg: direct::NewEndpoints, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, msg: direct::NewEndpoints, ctx: &mut Context<Self, Self::Reply>) {
         if self.endpoints == msg.0.as_ref() {
             return;
         }
 
         self.endpoints = msg.0.to_vec();
-        self.update_map_request().await;
+        if !self.update_map_request().await {
+            tracing::warn!("control did not take an update, dialing again");
+            ctx.stop();
+        }
     }
 }
 
@@ -525,8 +557,9 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for ControlRunner {
     ) {
         match msg {
             StreamMessage::Next(notifications) => {
-                if kv::has_derp_latency(&notifications) {
-                    self.update_map_request().await;
+                if kv::has_derp_latency(&notifications) && !self.update_map_request().await {
+                    tracing::warn!("control did not take an update, dialing again");
+                    ctx.stop();
                 }
             }
             StreamMessage::Finished(()) => {
@@ -564,9 +597,14 @@ impl kameo::Actor for DialerActor {
 impl DialerActor {
     #[message]
     async fn dial_next(&mut self, url: url::Url) -> Result<HttpConn, ts_control::Error> {
-        self.dialer
-            .full_connect_next(&url, &self.env.keys.machine_keys)
+        let dial = self
+            .dialer
+            .full_connect_next(&url, &self.env.keys.machine_keys);
+        tokio::time::timeout(CONTROL_LIMIT, dial)
             .await
+            .unwrap_or(Err(ts_control::Error::NetworkError(
+                ts_control::Operation::ConnectToControlServer,
+            )))
     }
 
     #[message]

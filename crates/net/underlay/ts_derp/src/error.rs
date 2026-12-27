@@ -1,6 +1,10 @@
 /// Errors encountered during derp client operation.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// No server of the region could be reached.
+    #[error("no derp server of the region could be reached")]
+    Unreachable,
+
     /// Error failed to parse.
     #[error(transparent)]
     BadUrl(#[from] url::ParseError),

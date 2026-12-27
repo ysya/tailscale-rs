@@ -352,6 +352,15 @@ impl Device {
             .map_err(Into::into)
     }
 
+    /// Dial control and DERP again, keeping open TCP connections. Call it after a sleep or a change of network.
+    pub async fn rebind(&self) -> Result<(), Error> {
+        self.runtime()?
+            .ask(ts_runtime::Rebind)
+            .await
+            .map_err(ts_runtime::Error::from)
+            .map_err(Into::into)
+    }
+
     /// Every peer in the current netmap.
     pub async fn peers(&self) -> Result<Vec<NodeInfo>, Error> {
         self.runtime()?

@@ -153,6 +153,21 @@ impl kameo::Actor for Runtime {
     }
 }
 
+/// Drop the connections to control and DERP and dial them again. For after a sleep or a change of network, when they can
+/// be dead without either end having said so. The overlay's TCP connections stay.
+#[derive(Clone, Copy, Debug)]
+pub struct Rebind;
+
+impl kameo::message::Message<Rebind> for Runtime {
+    type Reply = ();
+
+    async fn handle(&mut self, msg: Rebind, _ctx: &mut Context<Self, Self::Reply>) {
+        if let Err(e) = self.env.publish_noretain(msg).await {
+            tracing::error!(error = %e, "publishing rebind");
+        }
+    }
+}
+
 macro_rules! forward {
     ($actor:ty, $($msg:ty),* $(,)?) => {
         $(

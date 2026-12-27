@@ -111,6 +111,7 @@ impl kameo::Actor for Uniderp {
         let task = Task::spawn_link(&slf, start_runner(runner.clone()).boxed()).await;
 
         args.env.subscribe_store::<kv::DerpMap>(&slf, KV_OWNER);
+        args.env.subscribe::<crate::Rebind>(&slf).await?;
 
         args.env
             .register(Some(Self::name(args.region_id)), &slf)
@@ -208,6 +209,22 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Uniderp {
     }
 }
 
+impl Message<crate::Rebind> for Uniderp {
+    type Reply = ();
+
+    async fn handle(&mut self, _: crate::Rebind, ctx: &mut Context<Self, Self::Reply>) {
+        self.task.unlink(ctx.actor_ref()).await;
+        // Not gracefully: the task may be waiting to write to the dead connection.
+        self.task.kill();
+        self.task.wait_for_shutdown().await;
+        self.task = Task::spawn_link(
+            ctx.actor_ref(),
+            start_runner(self.runner_state.clone()).boxed(),
+        )
+        .await;
+    }
+}
+
 #[derive(Clone)]
 struct Runner {
     region_id: RegionId,
@@ -221,13 +238,27 @@ struct Runner {
 
 impl Runner {
     const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(10);
+    const CONNECT_LIMIT: Duration = Duration::from_secs(10);
 
     #[tracing::instrument(skip_all, fields(region_id = %self.region_id))]
     async fn run(&mut self) -> Result<(), ts_derp::Error> {
         loop {
             let pending = self.wait_for_activity().await;
-            let transport = self.connect(pending).await?;
-            self.run_transport(transport).await?;
+            // Until there is a network: an error out of here would use up the supervisor's restarts.
+            let lost = match tokio::time::timeout(Self::CONNECT_LIMIT, self.connect(pending)).await
+            {
+                Ok(Ok(transport)) => self
+                    .run_transport(transport)
+                    .await
+                    .err()
+                    .map(|e| e.to_string()),
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("timed out".into()),
+            };
+            if let Some(error) = lost {
+                tracing::warn!(error, "derp connection lost, dialing again");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
         }
     }
 
