@@ -1,7 +1,7 @@
 use core::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt, future::BoxFuture};
 use kameo::{
     actor::{ActorRef, Spawn, WeakActorRef},
     error::ActorStopReason,
@@ -21,6 +21,7 @@ use crate::{
     direct,
     env::Env,
     kv,
+    pace::Pace,
 };
 
 /// Actor responsible for maintaining the connection to control.
@@ -89,6 +90,9 @@ pub struct Params {
 
     /// The [`Env`] for this actor.
     pub(crate) env: Env,
+
+    /// Keeps its dials apart, also those before and after a restart.
+    pub(crate) pace: Pace,
 }
 
 pub(crate) const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("control");
@@ -113,9 +117,11 @@ impl kameo::Actor for ControlRunner {
     type Error = ControlRunnerError;
 
     async fn on_start(params: Params, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let started = std::time::Instant::now();
-        // Until there is a network: giving up here would use up the supervisor's restarts.
-        let client = loop {
+        // Until there is a network: giving up would only start this actor again.
+        let (started, client) = loop {
+            params.pace.start(REDIAL_WAIT).await;
+            // After the pause: this dial also answers every rebind that came during it.
+            let started = std::time::Instant::now();
             let dialed = params
                 .env
                 .ask::<DialerActor, _>(
@@ -127,11 +133,8 @@ impl kameo::Actor for ControlRunner {
                 )
                 .await;
             match dialed {
-                Ok(client) => break client,
-                Err(e) => {
-                    tracing::warn!(error = %e, "dialing control, trying again");
-                    tokio::time::sleep(REDIAL_WAIT).await;
-                }
+                Ok(client) => break (started, client),
+                Err(e) => tracing::warn!(error = %e, "dialing control, trying again"),
             }
         };
 
@@ -314,6 +317,22 @@ impl ControlRunner {
 }
 
 impl ControlRunner {
+    /// Start the runner, and start it again whenever it stops, for as long as `supervisor` runs.
+    pub(crate) async fn keep_running(
+        supervisor: &ActorRef<impl kameo::Actor>,
+        params: Params,
+    ) -> ActorRef<Self> {
+        Self::supervise(supervisor, params)
+            // It stops whenever control is to be dialed again, and an unstable network can ask for
+            // that any number of times. `Params::pace` keeps the starts apart.
+            .restart_limit(u32::MAX, REDIAL_WAIT)
+            // While it waits for control it reads no messages. A full mailbox would hold up the bus
+            // for every subscriber, and one more question would panic the registry (kameo 0.21.1,
+            // `try_forward`), which ends the device.
+            .spawn_with_mailbox(kameo::mailbox::unbounded())
+            .await
+    }
+
     /// Call `f` with a map request built from the current control actor state.
     ///
     /// `stream` dictates whether the request is built for a streaming netmap response or as a
@@ -389,7 +408,7 @@ impl ControlRunner {
 
 /// How long control has to take a connection or a request.
 const CONTROL_LIMIT: core::time::Duration = core::time::Duration::from_secs(10);
-/// The pause between two attempts to dial control.
+/// The least time from one dial of control to the next.
 const REDIAL_WAIT: core::time::Duration = core::time::Duration::from_secs(1);
 
 impl Message<crate::Rebind> for ControlRunner {
@@ -615,21 +634,30 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for ControlRunner {
     }
 }
 
+/// A step that connects to control in place of [`ControlDialer`], for tests.
+pub(crate) type Dial =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<HttpConn, ControlError>> + Send + Sync>;
+
 /// Control server dialer.
 pub struct DialerActor {
     dialer: ControlDialer,
+    instead: Option<Dial>,
     env: Env,
 }
 
 impl kameo::Actor for DialerActor {
-    type Args = Env;
+    type Args = (Env, Option<Dial>);
     type Error = crate::Error;
 
-    async fn on_start(env: Env, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
+    async fn on_start(
+        (env, instead): Self::Args,
+        slf: ActorRef<Self>,
+    ) -> Result<Self, Self::Error> {
         env.register(None, &slf).await?;
 
         Ok(Self {
             dialer: Default::default(),
+            instead,
             env,
         })
     }
@@ -639,9 +667,13 @@ impl kameo::Actor for DialerActor {
 impl DialerActor {
     #[message]
     async fn dial_next(&mut self, url: url::Url) -> Result<HttpConn, ts_control::Error> {
-        let dial = self
-            .dialer
-            .full_connect_next(&url, &self.env.keys.machine_keys);
+        let dial = match &self.instead {
+            Some(dial) => dial(),
+            None => self
+                .dialer
+                .full_connect_next(&url, &self.env.keys.machine_keys)
+                .boxed(),
+        };
         tokio::time::timeout(CONTROL_LIMIT, dial)
             .await
             .unwrap_or(Err(ts_control::Error::NetworkError(
@@ -652,5 +684,283 @@ impl DialerActor {
     #[message]
     fn update_dial_plan(&mut self, dial_plan: DialPlan) -> bool {
         self.dialer.update_dial_plan(&dial_plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+    use std::sync::Mutex;
+
+    use kameo::error::Infallible;
+    use tokio::{
+        io::DuplexStream,
+        sync::mpsc,
+        task::JoinSet,
+        time::{Instant, sleep, timeout},
+    };
+
+    use super::*;
+    use crate::Rebind;
+
+    /// What comes of dialing [`Control`].
+    #[derive(Clone, Copy)]
+    enum Dialed {
+        /// A connection on which control never says anything.
+        Silence,
+        /// A connection that ends at once.
+        HangUp,
+        /// No connection.
+        Nothing,
+    }
+
+    /// A control server in memory.
+    ///
+    /// The tests run on tokio's paused clock, which the pace and all waits go by. kameo's restart
+    /// limit and [`Rebind`] go by the real clock: it hardly moves meanwhile, so the limit is within
+    /// reach, and it still tells what came first.
+    struct Control {
+        dialed: Mutex<Dialed>,
+        dials: Mutex<Vec<Instant>>,
+        connections: Mutex<Vec<DuplexStream>>,
+    }
+
+    impl Control {
+        fn new(dialed: Dialed) -> Arc<Self> {
+            Arc::new(Self {
+                dialed: Mutex::new(dialed),
+                dials: Default::default(),
+                connections: Default::default(),
+            })
+        }
+
+        fn becomes(&self, dialed: Dialed) {
+            *self.dialed.lock().unwrap() = dialed;
+        }
+
+        fn dials(&self) -> Vec<Instant> {
+            self.dials.lock().unwrap().clone()
+        }
+
+        async fn dial(&self) -> Result<HttpConn, ControlError> {
+            self.dials.lock().unwrap().push(Instant::now());
+            let dialed = *self.dialed.lock().unwrap();
+            if let Dialed::Nothing = dialed {
+                return Err(ControlError::NetworkError(
+                    ts_control::Operation::ConnectToControlServer,
+                ));
+            }
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let connection = ts_http_util::http2::connect(ours).await?;
+            if let Dialed::Silence = dialed {
+                self.connections.lock().unwrap().push(theirs);
+            }
+            Ok(connection)
+        }
+
+        /// Waits for `count` dials in all.
+        async fn dialed(&self, count: usize) {
+            let dialing = async {
+                while self.dials().len() < count {
+                    sleep(REDIAL_WAIT / 10).await;
+                }
+            };
+            if timeout(REDIAL_WAIT * 60, dialing).await.is_err() {
+                panic!("no more than {} dials", self.dials().len());
+            }
+        }
+
+        fn assert_dials_are_apart(&self) {
+            let dials = self.dials();
+            for (one, next) in dials.iter().zip(&dials[1..]) {
+                let gap = *next - *one;
+                assert!(gap >= REDIAL_WAIT, "{gap:?} between two dials");
+            }
+        }
+    }
+
+    /// Runs the dialer and the runner the way [`crate::Runtime`] does.
+    struct Device;
+
+    impl kameo::Actor for Device {
+        type Args = (Env, Arc<Control>);
+        type Error = Infallible;
+
+        async fn on_start(
+            (env, control): Self::Args,
+            slf: ActorRef<Self>,
+        ) -> Result<Self, Self::Error> {
+            let dial: Dial = Arc::new(move || {
+                let control = control.clone();
+                async move { control.dial().await }.boxed()
+            });
+            DialerActor::supervise(&slf, (env.clone(), Some(dial)))
+                .spawn()
+                .await;
+            let params = Params {
+                config: Default::default(),
+                auth_key: None,
+                env,
+                pace: Default::default(),
+            };
+            ControlRunner::keep_running(&slf, params).await;
+            Ok(Self)
+        }
+    }
+
+    /// A question that the runner can always answer: when it was started.
+    struct Started;
+
+    impl Message<Started> for ControlRunner {
+        type Reply = Option<std::time::Instant>;
+
+        async fn handle(&mut self, _: Started, _: &mut Context<Self, Self::Reply>) -> Self::Reply {
+            Some(self.started)
+        }
+    }
+
+    /// A device whose runner has started, and so listens to the bus.
+    async fn device(control: &Arc<Control>) -> (Env, ActorRef<Device>, ActorRef<ControlRunner>) {
+        let env = Env::new(ts_keys::NodeState::generate());
+        let device = Device::spawn((env.clone(), control.clone()));
+        env.wait::<ControlRunner>(None).await.unwrap();
+        let runner = env.lookup::<ControlRunner>(None).await.unwrap();
+        (env, device, runner)
+    }
+
+    /// A device whose runner had control, and now waits for it.
+    async fn device_without_control(
+        control: &Arc<Control>,
+    ) -> (Env, ActorRef<Device>, ActorRef<ControlRunner>) {
+        let (env, device, runner) = device(control).await;
+        control.becomes(Dialed::Nothing);
+        env.publish_noretain(Rebind::now()).await.unwrap();
+        control.dialed(3).await;
+        (env, device, runner)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_rebinds_does_not_use_up_the_runner() {
+        let control = Control::new(Dialed::Silence);
+        let (env, _device, runner) = device(&control).await;
+
+        let mut last = (Rebind::now(), Instant::now());
+        for _ in 0..20 {
+            last = (Rebind::now(), Instant::now());
+            env.publish_noretain(last.0).await.unwrap();
+            sleep(Duration::from_millis(100)).await;
+        }
+        sleep(REDIAL_WAIT * 5).await;
+
+        let started = runner.ask(Started).await.expect("the runner answers");
+        assert!(started.unwrap() > last.0.0, "not started since the last");
+        control.assert_dials_are_apart();
+        // All that came during a pause are answered by one dial.
+        let after = control.dials().iter().filter(|at| **at > last.1).count();
+        assert_eq!(after, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_control_that_drops_every_connection_is_dialed_again() {
+        let control = Control::new(Dialed::HangUp);
+        let _device = device(&control).await;
+
+        control.dialed(11).await;
+        control.assert_dials_are_apart();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_runner_that_cannot_start_is_started_again() {
+        let control = Control::new(Dialed::Silence);
+        let env = Env::new(ts_keys::NodeState::generate());
+        env.bus.kill();
+        env.bus.wait_for_shutdown().await;
+        let _device = Device::spawn((env, control.clone()));
+
+        control.dialed(11).await;
+        control.assert_dials_are_apart();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_rebind_after_a_quiet_time_dials_at_once() {
+        let control = Control::new(Dialed::Silence);
+        let (env, _device, _runner) = device(&control).await;
+        sleep(REDIAL_WAIT * 10).await;
+
+        let begun = Instant::now();
+        env.publish_noretain(Rebind::now()).await.unwrap();
+        control.dialed(2).await;
+
+        let waited = control.dials()[1] - begun;
+        assert!(waited < REDIAL_WAIT / 100, "{waited:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_runner_that_waits_for_control_does_not_hold_up_the_bus() {
+        #[derive(Clone)]
+        struct News;
+
+        #[derive(kameo::Actor)]
+        struct Listener(mpsc::UnboundedSender<News>);
+
+        impl Message<News> for Listener {
+            type Reply = ();
+
+            async fn handle(&mut self, news: News, _: &mut Context<Self, Self::Reply>) {
+                self.0.send(news).unwrap();
+            }
+        }
+
+        let control = Control::new(Dialed::Silence);
+        let (env, _device, runner) = device_without_control(&control).await;
+        let (heard, mut news) = mpsc::unbounded_channel();
+        let listener = Listener::spawn(Listener(heard));
+        env.subscribe::<News>(&listener).await.unwrap();
+
+        let publishing = async {
+            for _ in 0..100 {
+                // A full mailbox refuses the question. That is not what this is about.
+                drop(runner.tell(Started).try_send());
+            }
+            for _ in 0..100 {
+                env.publish_noretain(Rebind::now()).await.unwrap();
+            }
+            env.publish_noretain(News).await.unwrap();
+            news.recv().await
+        };
+        let heard = timeout(Duration::from_secs(1), publishing).await;
+        assert!(heard.expect("the bus goes on").is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn questions_to_a_runner_that_waits_for_control_are_answered_later() {
+        let control = Control::new(Dialed::Silence);
+        let (env, _device, _runner) = device_without_control(&control).await;
+
+        let mut questions = JoinSet::new();
+        for _ in 0..100 {
+            let env = env.clone();
+            questions.spawn(async move { env.ask::<ControlRunner, _>(None, Started, false).await });
+        }
+        sleep(REDIAL_WAIT * 5).await;
+        assert!(questions.try_join_next().is_none(), "answered or refused");
+
+        control.becomes(Dialed::Silence);
+        let answers = timeout(REDIAL_WAIT * 2, questions.join_all()).await;
+        assert!(answers.expect("answers").iter().all(Result::is_ok));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_runner_that_waits_for_control_ends_with_its_device() {
+        let control = Control::new(Dialed::Silence);
+        let (_env, device, runner) = device_without_control(&control).await;
+
+        device.stop_gracefully().await.unwrap();
+        let ended = timeout(REDIAL_WAIT * 2, device.wait_for_shutdown()).await;
+        assert!(ended.is_ok() && !runner.is_alive());
+
+        let dials = control.dials().len();
+        sleep(REDIAL_WAIT * 5).await;
+        assert_eq!(control.dials().len(), dials);
     }
 }

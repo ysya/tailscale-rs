@@ -55,7 +55,10 @@ itertools.workspace = true
 zerocopy.workspace = true
 
 [dev-dependencies]
+ts_http_util.workspace = true
+
 itertools.workspace = true
+tokio = { workspace = true, features = ["io-util", "test-util"] }
 tokio-test = "0.4"
 
 [features]

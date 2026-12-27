@@ -24,6 +24,7 @@ mod kv;
 mod multiderp;
 mod netmon;
 mod netstack_actor;
+mod pace;
 mod packetfilter;
 mod path_discoverer;
 pub mod peer_tracker;
@@ -129,19 +130,19 @@ impl kameo::Actor for Runtime {
         .spawn()
         .await;
 
-        control_runner::DialerActor::supervise(&slf, env.clone())
+        control_runner::DialerActor::supervise(&slf, (env.clone(), None))
             .spawn()
             .await;
 
-        ControlRunner::supervise(
+        ControlRunner::keep_running(
             &slf,
             control_runner::Params {
                 config: config.control_config,
                 auth_key: config.auth_key,
                 env: env.clone(),
+                pace: Default::default(),
             },
         )
-        .spawn()
         .await;
 
         // Actors we forward messages for:
