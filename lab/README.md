@@ -45,7 +45,7 @@ control after 1 to 3 s (median 2), no panics.
 
 ## A device that waits for approval
 
-Headscale 0.30 can hold a device back, but takes `auth register` for an approval, so the approval is taken back:
+Headscale 0.30 can hold a device back, but `auth register` counts as an approval there, so that has to be undone first:
 
 ```sh
 docker compose --profile approval up -d --wait
@@ -60,6 +60,9 @@ ha auth register "${link##*/}" lab
 ha nodes unapprove --force lab-node
 held rebind && sleep 5                  # until it has asked again
 held status                             # error auth key rejected
+ha nodes approve lab-node
+held rebind && sleep 5
+held status                             # authorized lab-node 100.64.0.1 expires=never
 ```
 
 ## Clean up

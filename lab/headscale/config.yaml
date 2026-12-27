@@ -8,4 +8,5 @@ dns: { magic_dns: true, base_domain: lab.example.com, override_local_dns: false 
 policy: { mode: file, path: /etc/headscale/policy.json }
 # Tailscale's public relays, for as long as there is no direct path between two devices.
 derp: { urls: [ "https://controlplane.tailscale.com/derpmap/default" ] }
-log: { level: info }
+# Quiet: at `info` it logs the id of every sign-in link.
+log: { level: warn }
