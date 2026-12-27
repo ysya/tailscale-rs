@@ -446,14 +446,16 @@ impl Message<RegisterResult> for ControlRunner {
         self.state
             .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
 
-        let reader = self
-            .with_map_request(true, async |req| {
-                let map_url = self.params.config.server_url.join("machine/map").unwrap();
+        let reader = self.with_map_request(true, async |req| {
+            let map_url = self.params.config.server_url.join("machine/map").unwrap();
 
-                send_map_request(req, &map_url, &conn).await
-            })
-            .await
-            .unwrap();
+            send_map_request(req, &map_url, &conn).await
+        });
+        let Ok(Ok(reader)) = tokio::time::timeout(CONTROL_LIMIT, reader).await else {
+            tracing::warn!("control did not start the netmap, dialing again");
+            ctx.stop();
+            return;
+        };
 
         let stream = map_stream(reader).map(Arc::new);
 
@@ -494,8 +496,18 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             }
         };
 
-        if let RegState::Registered(conn) = &self.state {
-            let _ = handle_ping(&msg, &self.params.config.server_url, conn).await;
+        if let RegState::Registered(conn) = &self.state
+            && msg.ping.is_some()
+        {
+            // On its own: waiting here for an answer over a dead connection would stop this actor for good.
+            let (msg, url, conn) = (
+                msg.clone(),
+                self.params.config.server_url.clone(),
+                conn.clone(),
+            );
+            tokio::spawn(tokio::time::timeout(CONTROL_LIMIT, async move {
+                let _ = handle_ping(&msg, &url, &conn).await;
+            }));
         }
 
         if let Some(dial_plan) = &msg.dial_plan

@@ -182,7 +182,7 @@ pub struct Device {
     channel: Channel,
     shutting_down: Arc<AtomicBool>,
     /// Our own addresses, kept so that connecting to a peer does not wait for control.
-    addrs: tokio::sync::OnceCell<(Ipv4Addr, Ipv6Addr)>,
+    addrs: Arc<tokio::sync::OnceCell<(Ipv4Addr, Ipv6Addr)>>,
 }
 
 /// Whether this node is authorized to join the tailnet.
