@@ -4,7 +4,7 @@ use std::sync::Arc;
 use futures::{FutureExt, StreamExt, future::BoxFuture};
 use kameo::{
     actor::{ActorRef, Spawn, WeakActorRef},
-    error::ActorStopReason,
+    error::{ActorStopReason, SendError},
     message::{Context, StreamMessage},
     prelude::{Message, ReplySender},
     reply::DelegatedReply,
@@ -122,19 +122,21 @@ impl kameo::Actor for ControlRunner {
             params.pace.start(REDIAL_WAIT).await;
             // After the pause: this dial also answers every rebind that came during it.
             let started = std::time::Instant::now();
-            let dialed = params
-                .env
-                .ask::<DialerActor, _>(
-                    None,
-                    DialNext {
-                        url: params.config.server_url.clone(),
-                    },
-                    true,
-                )
+            // Not with `Env::ask`: when the device goes while this waits for control, the dialer has
+            // stopped for good, and `Env::ask` would look for it without end.
+            params.env.wait::<DialerActor>(None).await?;
+            let dialer = params.env.lookup::<DialerActor>(None).await?;
+            let dialed = dialer
+                .ask(DialNext {
+                    url: params.config.server_url.clone(),
+                })
                 .await;
             match dialed {
                 Ok(client) => break (started, client),
-                Err(e) => tracing::warn!(error = %e, "dialing control, trying again"),
+                Err(SendError::HandlerError(e)) => {
+                    tracing::warn!(error = %e, "dialing control, trying again");
+                }
+                Err(e) => return Err(crate::Error::from(e).with_actor_info(&dialer).into()),
             }
         };
 
@@ -697,7 +699,7 @@ mod tests {
         io::DuplexStream,
         sync::mpsc,
         task::JoinSet,
-        time::{Instant, sleep, timeout},
+        time::{Instant, advance, sleep, timeout},
     };
 
     use super::*;
@@ -952,15 +954,26 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_runner_that_waits_for_control_ends_with_its_device() {
-        let control = Control::new(Dialed::Silence);
-        let (_env, device, runner) = device_without_control(&control).await;
+        for shut_down in [true, false] {
+            let control = Control::new(Dialed::Silence);
+            let (env, device, runner) = device_without_control(&control).await;
 
-        device.stop_gracefully().await.unwrap();
-        let ended = timeout(REDIAL_WAIT * 2, device.wait_for_shutdown()).await;
-        assert!(ended.is_ok() && !runner.is_alive());
+            // A shutdown keeps its reference to the device until the end, a drop has none.
+            let _device = if shut_down {
+                device.stop_gracefully().await.unwrap();
+                Some(device)
+            } else {
+                drop(device);
+                None
+            };
+            // Not by a sleep: with a runner that never waits, the paused clock would stand still.
+            for _ in 0..1000 {
+                advance(REDIAL_WAIT / 100).await;
+            }
 
-        let dials = control.dials().len();
-        sleep(REDIAL_WAIT * 5).await;
-        assert_eq!(control.dials().len(), dials);
+            let dials = control.dials().len();
+            assert!(!runner.is_alive(), "shut down: {shut_down}, {dials} dials");
+            assert!(env.registry.is_alive(), "shut down: {shut_down}, panicked");
+        }
     }
 }
