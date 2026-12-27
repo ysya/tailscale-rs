@@ -55,6 +55,9 @@ pub fn latency_map_key(id: RegionId) -> String {
     format!("{id}-v4")
 }
 
+/// How long one region has to answer.
+const REGION_LIMIT: Duration = Duration::from_secs(5);
+
 /// Measure all regions in the supplied [`DerpMap`] and return a binary heap sorted by
 /// mean per-region sample time.
 #[tracing::instrument(skip_all)]
@@ -73,9 +76,13 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
         let config = config.https;
 
         joinset.spawn(async move {
-            let sample_info = crate::measure_https_latency(&servers, config)
-                .await
-                .map(|(dur, _info, addr)| (dur, addr));
+            // The network can go away half way: without a limit this would wait forever.
+            let sample_info =
+                tokio::time::timeout(REGION_LIMIT, crate::measure_https_latency(&servers, config))
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|(dur, _info, addr)| (dur, addr));
 
             Result::<_, crate::https::Error>::Ok((id, latency_map_key, sample_info))
         });
