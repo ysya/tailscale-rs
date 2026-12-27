@@ -232,7 +232,7 @@ impl DataPlane {
                         }
                     };
 
-                    let (_src_port, dst_port) = match pkt.transport {
+                    let (_src_port, dst_port) = match &pkt.transport {
                         Some(etherparse::TransportSlice::Udp(udp)) => {
                             (udp.source_port(), udp.destination_port())
                         }
@@ -241,6 +241,14 @@ impl DataPlane {
                         }
                         _ => (0, 0),
                     };
+
+                    // The filter governs new connections. A TCP packet that does not open one belongs to a
+                    // connection that was allowed when it was opened, by us or by the peer (as in Go's filter).
+                    if let Some(etherparse::TransportSlice::Tcp(tcp)) = &pkt.transport
+                        && (!tcp.syn() || tcp.ack())
+                    {
+                        return true;
+                    }
 
                     let info = ts_packetfilter::PacketInfo {
                         ip_proto: proto,
