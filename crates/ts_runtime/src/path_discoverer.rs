@@ -266,9 +266,8 @@ impl PeerPd {
         self.started_probing = true;
 
         self.tx_lookup.clear();
+        let had_path = !self.previous_probe_latencies.is_empty();
         self.previous_probe_latencies.clear();
-
-        let latencies_was_empty = self.previous_probe_latencies.is_empty();
 
         for (ep, state) in self.current_probes.drain() {
             let ProbeState::Success { latency, transport } = state else {
@@ -281,7 +280,8 @@ impl PeerPd {
                 .insert((transport, ep), latency);
         }
 
-        if latencies_was_empty != self.previous_probe_latencies.is_empty() {
+        // Also when the last path just stopped answering: `None` sends the peer's traffic back to DERP.
+        if had_path || !self.previous_probe_latencies.is_empty() {
             let best = self
                 .previous_probe_latencies
                 .iter()
