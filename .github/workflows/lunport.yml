@@ -1,0 +1,78 @@
+name: lunport
+
+on:
+  push:
+    branches:
+      - "fix/lunport-patches-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: full
+  rust_toolchain: 1.98.1
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: test (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+          - runner: macos-15
+            triple: aarch64-apple-darwin
+          - runner: windows-2025
+            triple: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: ${{ env.rust_toolchain }}
+          builder-triple: ${{ matrix.triple }}
+      - name: Test (cargo test)
+        run: |-
+          cargo test --locked --lib --tests \
+            -p tailscale -p ts_runtime -p ts_control -p ts_control_serde -p ts_dataplane \
+            -p ts_netcheck -p ts_derp -p ts_kv_store_kameo -p ts_tls_util
+
+  lint:
+    name: lint
+    runs-on: ubuntu-24.04
+    env:
+      # The Python and Elixir bindings need their own toolchains, so they are left out.
+      COMMON_FLAGS: --locked --workspace --exclude ts_python --exclude ts_elixir --all-features --no-deps
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup rust
+        uses: ./.github/actions/setup-rust
+        with:
+          toolchain-version: ${{ env.rust_toolchain }}
+          builder-triple: x86_64-unknown-linux-gnu
+          components: clippy
+      # Installed directly: the local setup action would also make nightly the override toolchain.
+      - name: Install nightly rustfmt
+        uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master 08/05/2026
+        with:
+          toolchain: nightly
+          components: rustfmt
+      - name: Check formatting (cargo fmt)
+        run: cargo +nightly fmt --check
+      - name: Lint lib targets (cargo clippy)
+        run: cargo clippy $COMMON_FLAGS --lib -- -D warnings
+      - name: Lint other targets (cargo clippy)
+        run: cargo clippy $COMMON_FLAGS --bins --tests --benches --examples -- -D warnings -A missing_docs
